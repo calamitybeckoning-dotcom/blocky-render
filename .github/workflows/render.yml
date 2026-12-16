@@ -1,0 +1,98 @@
+name: render
+on:
+  workflow_dispatch:
+    inputs:
+      ranges:
+        description: "Frame ranges, one job each, e.g. 0-599,600-1199"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.p.outputs.matrix }}
+    steps:
+      - id: p
+        env:
+          RANGES: ${{ inputs.ranges }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os, json
+          parts = [p.strip() for p in os.environ["RANGES"].split(",") if p.strip()]
+          print("matrix=" + json.dumps([{"id": i, "range": p} for i, p in enumerate(parts)]))
+          PY
+
+  render:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: System libraries
+        timeout-minutes: 20
+        run: |
+          PKGS="ffmpeg fonts-liberation libnss3 libdbus-1-3 libatk1.0-0t64 libatk-bridge2.0-0t64 libasound2t64 libxrandr2 libxkbcommon0 libxfixes3 libxcomposite1 libxdamage1 libgbm1 libcups2t64 libpango-1.0-0 libcairo2 libxshmfence1"
+          OPT="-o DPkg::Lock::Timeout=60 -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
+          for i in 1 2 3; do
+            if timeout 150 sudo apt-get $OPT update -y && timeout 360 sudo apt-get $OPT install -y --no-install-recommends $PKGS; then echo "apt ok on try $i"; break; fi
+            echo "apt try $i failed"; sudo pkill -9 -x apt-get || true; sudo pkill -9 -x dpkg || true; sudo dpkg --configure -a || true; sleep 5
+            [ "$i" = 3 ] && exit 1
+          done
+      - name: Open the bundle
+        env:
+          SCENE_KEY: ${{ secrets.SCENE_KEY }}
+        run: |
+          mkdir -p work
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SCENE_KEY -in scene.bin | tar xz -C work
+          echo "bundle opened: $(ls work | wc -l) entries"
+      - name: Install
+        working-directory: work
+        run: npm i --no-save --no-audit --no-fund --loglevel=error puppeteer@24 > ../install.log 2>&1 || { echo "install failed (log is sealed)"; exit 1; }
+      - name: Render
+        working-directory: work
+        env:
+          RANGE: ${{ matrix.range }}
+        run: |
+          mkdir -p ../pack
+          echo "cores: $(nproc), RAM: $(free -g | awk '/Mem:/{print $2}') GB"
+          START=$(date +%s)
+          node serve.mjs > ../serve.log 2>&1 &
+          sleep 2
+          set +e
+          node render-cloud.mjs "$RANGE" > ../render.log 2>&1
+          RC=$?
+          set -e
+          tail -n 3 ../render.log | sed -e 's/[^ ]*s\/frame/&/' | grep -o '[0-9.]* s/frame' || true
+          echo "render seconds: $(( $(date +%s) - START )), exit code $RC"
+          [ -f out/chunk.mp4 ] && cp out/chunk.mp4 ../pack/
+          exit $RC
+      - name: Seal the results
+        if: always()
+        env:
+          SCENE_KEY: ${{ secrets.SCENE_KEY }}
+          ID: ${{ matrix.id }}
+          RANGE: ${{ matrix.range }}
+        run: |
+          mkdir -p out pack
+          cp render.log install.log serve.log pack/ 2>/dev/null || true
+          printf 'id=%s\nrange=%s\n' "$ID" "$RANGE" > pack/meta.txt
+          tar cf - -C pack . | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SCENE_KEY -out "out/sealed-$ID.enc"
+          ls -la out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sealed-${{ matrix.id }}
+          path: out
+          retention-days: 2
+          compression-level: 0
